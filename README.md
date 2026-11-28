@@ -1,0 +1,147 @@
+# Robot Dashboard
+
+A Raspberry Pi robot dashboard that brings everything onto one screen:
+
+- **Live camera** with real-time **face recognition** (known people in blue, unknown in red)
+- **Ultrasonic radar** showing the distance ahead, with a warning when something is too close
+- **Line-tracking sensor** status (left / middle / right)
+- **Who's here** panel showing each recognised person's introduction
+- **Add new person** button that lights up when an unknown face is in view, letting you save their face with a name and introduction
+
+Everything runs locally on the Pi — no cloud services, and face data never leaves the device.
+
+## Hardware
+
+| Part | Details |
+|---|---|
+| Raspberry Pi | Tested on a Raspberry Pi 4 Model B (2 GB), Raspberry Pi OS Bookworm (64-bit) |
+| Camera | Raspberry Pi camera on the CSI port (tested with an OV5647 / Camera v1.3) |
+| Ultrasonic sensor | HC-SR04 style, trigger on GPIO 11, echo on GPIO 8 |
+| Line-tracking sensor | 3-channel, left GPIO 20, middle GPIO 16, right GPIO 19 |
+| Robot HAT | Motor/servo HAT with a PCA9685 PWM controller at I²C `0x40` (not used by the dashboard yet) |
+
+GPIO numbers are BCM numbering. If your wiring differs, change the constants near the top of `robot_dashboard.py`.
+
+## Installation
+
+### 1. System packages
+
+```bash
+sudo apt update
+sudo apt install -y python3-picamera2 python3-opencv opencv-data python3-pyqt5 python3-gpiozero python3-lgpio
+```
+
+OpenCV **4.5.4 or newer** is required (Raspberry Pi OS Bookworm ships 4.6).
+
+### 2. Get the code
+
+```bash
+git clone <your-repo-url> ~/robot
+cd ~/robot
+```
+
+### 3. Download the face models
+
+The models are not stored in the repository. Download them from the [OpenCV Model Zoo](https://github.com/opencv/opencv_zoo):
+
+```bash
+mkdir -p models
+# YuNet face detector (2022 version — the newer 2023 model needs OpenCV 4.8+)
+curl -L -o models/face_detection_yunet_2022mar.onnx \
+  https://media.githubusercontent.com/media/opencv/opencv_zoo/7e062e54cf5410c09b795ff71b4a255e58498c79/models/face_detection_yunet/face_detection_yunet_2022mar.onnx
+# SFace face recogniser
+curl -L -o models/face_recognition_sface_2021dec.onnx \
+  https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx
+```
+
+Check they downloaded correctly (about 340 KB and 37 MB):
+
+```bash
+ls -lh models/
+```
+
+## Usage
+
+### Robot Dashboard (main app)
+
+```bash
+python3 robot_dashboard.py
+```
+
+Options: `--rotate 90|180|270` if the camera is mounted sideways or upside down.
+
+To add someone: when an unknown face appears, press **Add new person**, type a name and an introduction, press **Capture face**, and have them look at the camera while turning their head slightly. Ten photos are taken in about five seconds.
+
+### Other tools
+
+| Script | What it does |
+|---|---|
+| `face_app.py` | Face recognition app with tabs to add people and to **edit introductions or delete people** |
+| `face_enroll.py --name NAME` | Add a person from the command line |
+| `face_recognize.py` | Simple face recognition window (no sensors) |
+| `face_detect.py` | Face detection only (OpenCV Haar cascade, no recognition) |
+| `camera_stream.py` | Streams the camera to a browser at `http://<pi-ip>:8000` |
+| `facelib.py` | Shared code: camera, face detection/recognition, saved-face storage |
+
+Only one program can use the camera at a time — close one before starting another.
+
+### Desktop menu shortcut (optional)
+
+Create `~/.local/share/applications/robot-dashboard.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Robot Dashboard
+Comment=Camera, face recognition, radar and line sensors
+Exec=python3 /home/<user>/robot/robot_dashboard.py
+Path=/home/<user>/robot
+Icon=camera-photo
+Terminal=false
+Categories=Utility;
+```
+
+It then appears under **Accessories → Robot Dashboard**.
+
+## How it works
+
+- **Face detection:** [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), run on a half-size frame for speed.
+- **Face recognition:** [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) turns each face into a 128-number feature vector, compared with saved faces by cosine similarity. A score of **0.363 or more** counts as a match.
+- Recognition runs about twice a second; between passes, names follow their faces by position. This keeps the dashboard at roughly 6–9 fps on a Pi 4.
+- **Ultrasonic radar:** the sensor faces forward and does not sweep, so the radar shows the reading inside a ~30° beam straight ahead, up to 2 m. Readings under 20 cm turn red.
+- **Line sensors:** `LINE` means no reflection (dark line, or nothing underneath); `surface` means a light, reflective floor.
+
+## Saved face data
+
+People are stored in `faces/<name>/`:
+
+- `000.jpg` … `009.jpg` — aligned face crops
+- `info.json` — name and introduction
+
+This folder is excluded by `.gitignore` so personal photos are never pushed to GitHub. Only add people who have agreed to it. To remove someone, use **Delete person** in `face_app.py` or delete their folder.
+
+## Project structure
+
+```
+robot/
+├── robot_dashboard.py   # main all-in-one dashboard
+├── face_app.py          # face recognition + people management
+├── face_enroll.py       # command-line enrolment
+├── face_recognize.py    # simple recognition window
+├── face_detect.py       # detection-only demo
+├── camera_stream.py     # browser MJPEG stream
+├── facelib.py           # shared helpers
+├── models/              # ONNX models (downloaded, not committed)
+└── faces/               # saved people (local only, not committed)
+```
+
+## Troubleshooting
+
+- **Camera busy / "failed to acquire camera":** another program is using it. Close it, or run `pkill -f robot_dashboard.py`.
+- **`QStandardPaths: wrong permissions on runtime directory`:** harmless warning, can be ignored.
+- **"Could not load face model" / ONNX errors:** the models are missing or incomplete — repeat the download step.
+- **Radar always shows the same small distance:** check nothing is directly in front of the sensor, and check its cable.
+
+## Credits
+
+Face models from the [OpenCV Model Zoo](https://github.com/opencv/opencv_zoo); see that repository for their licences.

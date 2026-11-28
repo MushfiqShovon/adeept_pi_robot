@@ -1,0 +1,31 @@
+# Personal face data (photos + introductions) — never commit biometric data
+faces/
+
+# Downloaded ONNX models (large; see README for download commands)
+models/*.onnx
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# lgpio notification pipes created in the working directory
+.lgd-*
+
+# Captured images / recordings and logs
+*.jpg
+*.jpeg
+*.png
+*.h264
+*.mp4
+*.log
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
