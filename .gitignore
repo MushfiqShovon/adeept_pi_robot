@@ -29,3 +29,6 @@ env/
 *.swp
 *~
 .DS_Store
+
+# Local tuning settings saved by the dashboard
+settings.json

@@ -4,8 +4,10 @@
 Usage:  python3 ~/robot/robot_dashboard.py [--rotate 0|90|180|270]
 """
 import argparse
+import json
 import math
 import shutil
+import signal
 import sys
 import time
 import warnings
@@ -15,12 +17,15 @@ from gpiozero import DistanceSensor, InputDevice
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QSpinBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
 import facelib
+from camera_tilt import TILT_DOWN, TILT_UP, CameraTilt
+from lights import Lights
+from motors import Motors, force_all_low
 
 warnings.filterwarnings("ignore", module="gpiozero")  # software-timed ultrasonic warning
 
@@ -35,6 +40,39 @@ DETECT_SCALE = 0.5        # detect faces on a half-size frame for speed
 RECOGNISE_EVERY = 0.5     # seconds between (slow) recognition passes
 CAPTURE_COUNT = 10        # photos saved per new person
 CAPTURE_GAP = 0.5         # seconds between saved photos
+TRACK_DEADZONE = 0.08     # ignore face offsets smaller than this (fraction of half the frame height)
+TRACK_GAIN = 18           # servo ticks per frame when the face is at the top/bottom edge
+MANUAL_STEP = 20          # servo ticks per press of the up/down buttons
+CAMERA_TIMEOUT = 2.0      # seconds to wait for a frame before restarting the camera
+# Turning defaults; the live values are edited in the ⚙ settings window and saved to settings.json.
+TURN_DEFAULTS = {
+    "min_ms": 7,          # shortest turning burst (face just outside the dead zone)
+    "max_ms": 20,         # longest turning burst (face at the very edge of the frame)
+    "cooldown": 0.6,      # seconds between bursts, so the camera sees where the robot ended up
+    "deadzone": 15,       # % of half the frame width around the centre where the robot does not turn
+    "speed": 100,         # motor power % (lower values may not overcome friction)
+}
+SETTINGS_FILE = facelib.ROBOT_DIR / "settings.json"
+
+
+def load_turn_settings():
+    settings = dict(TURN_DEFAULTS)
+    try:
+        with open(SETTINGS_FILE) as f:
+            saved = json.load(f).get("turn", {})
+        settings.update({k: type(TURN_DEFAULTS[k])(v) for k, v in saved.items() if k in TURN_DEFAULTS})
+    except (OSError, ValueError, TypeError):
+        pass
+    return settings
+
+
+def save_turn_settings(settings):
+    try:
+        with open(SETTINGS_FILE, "w") as f:
+            json.dump({"turn": settings}, f, indent=2)
+    except OSError as e:
+        print(f"Could not save settings: {e}", flush=True)
+CAMERA_RETRY = 3000       # ms between camera restart attempts
 
 # Colour theme (blue first)
 BLUE = "#2f8bff"
@@ -52,6 +90,7 @@ FONT = "Piboto"
 BOX_KNOWN = (255, 139, 47)      # blue
 BOX_UNKNOWN = (122, 92, 255)    # red-pink
 BOX_CAPTURE = (255, 225, 56)    # cyan
+BOX_TRACK = (255, 255, 160)     # bright cyan for the tracked person
 
 STYLE = f"""
 QWidget {{ color: {TEXT}; font-family: "{FONT}"; }}
@@ -113,6 +152,32 @@ QProgressBar::chunk {{
 }}
 QToolTip {{ background: {CARD}; color: {TEXT}; border: 1px solid {BLUE}; padding: 4px; }}
 QMessageBox QLabel {{ color: {TEXT}; }}
+QComboBox {{
+    background: #050d1a; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 3px 10px; color: {TEXT}; font-size: 13px; min-width: 120px;
+}}
+QComboBox:hover, QComboBox:focus {{ border: 1px solid {BLUE}; }}
+QComboBox QAbstractItemView {{
+    background: {CARD}; color: {TEXT}; border: 1px solid {BORDER};
+    selection-background-color: {BLUE};
+}}
+QPushButton#tiltBtn {{ padding: 2px 0; min-width: 30px; max-width: 30px; font-size: 13px; }}
+QLabel#tiltLabel {{ color: {MUTED}; font-size: 12px; }}
+QPushButton#lightBtn {{ border-radius: 14px; padding: 6px 16px; font-size: 13px; }}
+QPushButton#lightBtn:checked {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #fff3b0, stop:1 #ffc83d);
+    color: #1a1300; border: 1px solid #ffe27a; font-weight: bold;
+}}
+QSpinBox, QDoubleSpinBox {{
+    background: #050d1a; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 4px 8px; color: {TEXT}; font-size: 14px; min-width: 90px;
+}}
+QSpinBox:focus, QDoubleSpinBox:focus {{ border: 1px solid {BLUE}; }}
+QDialog QLabel#hint {{ color: {MUTED}; font-size: 12px; }}
+QCheckBox {{ color: {TEXT}; font-size: 13px; spacing: 6px; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1px solid {BORDER}; background: #050d1a; }}
+QCheckBox::indicator:checked {{ background: {BLUE}; border: 1px solid {BLUE_LIGHT}; }}
+QCheckBox::indicator:disabled {{ background: #12233d; }}
 """
 
 
@@ -374,6 +439,123 @@ class EnrollDialog(QDialog):
         super().reject()
 
 
+class TuningDialog(QDialog):
+    """Live controls for how the robot turns while tracking a face."""
+
+    def __init__(self, dashboard):
+        super().__init__(dashboard)
+        self.dashboard = dashboard
+        self.setWindowTitle("Tracking settings")
+        self.setMinimumWidth(420)
+        cfg = dashboard.turn_cfg
+
+        heading = QLabel("Turning settings")
+        heading.setObjectName("dialogTitle")
+        hint = QLabel("Changes apply immediately and are saved for next time.")
+        hint.setObjectName("hint")
+
+        self.min_ms = QSpinBox()
+        self.min_ms.setRange(1, 1000)
+        self.min_ms.setSuffix(" ms")
+        self.max_ms = QSpinBox()
+        self.max_ms.setRange(1, 1000)
+        self.max_ms.setSuffix(" ms")
+        self.cooldown = QDoubleSpinBox()
+        self.cooldown.setRange(0.1, 5.0)
+        self.cooldown.setSingleStep(0.1)
+        self.cooldown.setDecimals(1)
+        self.cooldown.setSuffix(" s")
+        self.deadzone = QSpinBox()
+        self.deadzone.setRange(0, 80)
+        self.deadzone.setSuffix(" %")
+        self.speed = QSpinBox()
+        self.speed.setRange(10, 100)
+        self.speed.setSingleStep(5)
+        self.speed.setSuffix(" %")
+        self.fields = {"min_ms": self.min_ms, "max_ms": self.max_ms, "cooldown": self.cooldown,
+                       "deadzone": self.deadzone, "speed": self.speed}
+        self.load(cfg)
+        for box in self.fields.values():
+            box.valueChanged.connect(self.changed)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+        form.addRow("Shortest burst", self.stepper(self.min_ms))
+        form.addRow("Longest burst", self.stepper(self.max_ms))
+        form.addRow("Pause between bursts", self.stepper(self.cooldown))
+        form.addRow("No-turn zone (centre)", self.stepper(self.deadzone))
+        form.addRow("Motor power", self.stepper(self.speed))
+
+        explain = QLabel("Bursts are short pulses of the wheels. A face just outside the no-turn zone gets the "
+                         "shortest burst; a face at the edge of the frame gets the longest.")
+        explain.setObjectName("hint")
+        explain.setWordWrap(True)
+
+        reset = QPushButton("Reset to defaults")
+        reset.clicked.connect(lambda: self.load(TURN_DEFAULTS, apply=True))
+        close = QPushButton("Close")
+        close.setObjectName("primary")
+        close.clicked.connect(self.accept)
+        buttons = QHBoxLayout()
+        buttons.addWidget(reset)
+        buttons.addStretch()
+        buttons.addWidget(close)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+        layout.addWidget(heading)
+        layout.addWidget(hint)
+        layout.addLayout(form)
+        layout.addWidget(explain)
+        layout.addLayout(buttons)
+
+    @staticmethod
+    def stepper(box):
+        """A spin box with large − / + buttons (the theme hides the small built-in arrows)."""
+        box.setButtonSymbols(QSpinBox.NoButtons)
+        box.setAlignment(Qt.AlignCenter)
+        minus, plus = QPushButton("−"), QPushButton("+")
+        for btn in (minus, plus):
+            btn.setObjectName("tiltBtn")
+            btn.setAutoRepeat(True)
+        minus.clicked.connect(box.stepDown)
+        plus.clicked.connect(box.stepUp)
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(minus)
+        layout.addWidget(box, 1)
+        layout.addWidget(plus)
+        return row
+
+    def load(self, cfg, apply=False):
+        for key, box in self.fields.items():
+            box.blockSignals(True)
+            box.setValue(cfg[key])
+            box.blockSignals(False)
+        if apply:
+            self.changed()
+
+    def changed(self):
+        # Keep the longest burst at least as long as the shortest one.
+        if self.max_ms.value() < self.min_ms.value():
+            sender = self.sender()
+            if sender is self.max_ms:
+                self.min_ms.blockSignals(True)
+                self.min_ms.setValue(self.max_ms.value())
+                self.min_ms.blockSignals(False)
+            else:
+                self.max_ms.blockSignals(True)
+                self.max_ms.setValue(self.min_ms.value())
+                self.max_ms.blockSignals(False)
+        cfg = {key: box.value() for key, box in self.fields.items()}
+        cfg["cooldown"] = round(cfg["cooldown"], 1)
+        self.dashboard.turn_cfg = cfg
+        save_turn_settings(cfg)
+
+
 class Dashboard(QMainWindow):
     def __init__(self, rotate):
         super().__init__()
@@ -388,10 +570,33 @@ class Dashboard(QMainWindow):
         self.present = None
         self.capture = None   # {"name", "intro", "dir", "start", "saved", "last"} while adding a person
         self.dialog = None
+        self.camera_restarts = 0
 
         self.ultrasonic = DistanceSensor(echo=ULTRASONIC_ECHO, trigger=ULTRASONIC_TRIGGER,
                                          max_distance=RADAR_RANGE)
         self.line_sensors = [InputDevice(pin, pull_up=None, active_state=True) for _, pin in LINE_PINS]
+        try:
+            self.tilt = CameraTilt()
+        except OSError as e:
+            print(f"Camera tilt servo not available: {e}", flush=True)
+            self.tilt = None
+        # Tracking needs the camera's vertical axis: flip for 180°, impossible for 90°/270°.
+        self.tilt_sign = {0: 1, 180: -1}.get(rotate)
+        self.track_name = None
+        try:
+            self.motors = Motors()
+        except Exception as e:
+            print(f"Wheel motors not available: {e}", flush=True)
+            self.motors = None
+        try:
+            self.lights = Lights()
+        except Exception as e:
+            print(f"Lights not available: {e}", flush=True)
+            self.lights = None
+        self.last_turn = 0.0
+        self.turn_cfg = load_turn_settings()
+        self.tuning = None
+        self.closed = False
 
         self._build_ui()
 
@@ -426,6 +631,14 @@ class Dashboard(QMainWindow):
         header.addWidget(logo)
         header.addLayout(titles)
         header.addStretch()
+        self.light_btn = QPushButton("Headlights")
+        self.light_btn.setObjectName("lightBtn")
+        self.light_btn.setCheckable(True)
+        self.light_btn.setToolTip("Turn the robot's lights on or off")
+        self.light_btn.toggled.connect(self.set_lights)
+        self.light_btn.setEnabled(self.lights is not None)
+        header.addWidget(self.light_btn)
+        header.addSpacing(8)
         for chip in (self.faces_chip, self.people_chip, self.fps_chip):
             chip.setObjectName("chip")
             chip.setTextFormat(Qt.RichText)
@@ -439,7 +652,48 @@ class Dashboard(QMainWindow):
         self.video.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         live = QLabel("● LIVE")
         live.setObjectName("live")
-        camera_card = make_card("Live camera", self.video, live)
+        self.tilt_label = QLabel()
+        self.tilt_label.setObjectName("tiltLabel")
+        tilt_up = QPushButton("▲")
+        tilt_down = QPushButton("▼")
+        for btn, delta, tip in ((tilt_up, -MANUAL_STEP, "Tilt camera up"), (tilt_down, MANUAL_STEP, "Tilt camera down")):
+            btn.setObjectName("tiltBtn")
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _, d=delta: self.nudge_tilt(d))
+        self.track_combo = QComboBox()
+        self.track_combo.setToolTip("Tilt the camera to keep this person in the middle of the frame")
+        self.track_combo.currentIndexChanged.connect(self.track_selection_changed)
+        controls = QWidget()
+        bar = QHBoxLayout(controls)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(8)
+        bar.addWidget(self.tilt_label)
+        bar.addWidget(tilt_up)
+        bar.addWidget(tilt_down)
+        bar.addSpacing(10)
+        bar.addWidget(QLabel("Track"))
+        bar.addWidget(self.track_combo)
+        self.turn_check = QCheckBox("Turn robot")
+        self.turn_check.setToolTip("Also turn the robot left/right on its wheels to keep the person centred")
+        self.turn_check.toggled.connect(lambda on: None if on else self.stop_turning())
+        if self.motors is None or self.tilt_sign is None:
+            self.turn_check.setEnabled(False)
+        bar.addWidget(self.turn_check)
+        settings_btn = QPushButton("⚙")
+        settings_btn.setObjectName("tiltBtn")
+        settings_btn.setToolTip("Tracking settings: turning burst lengths, pause, no-turn zone, power")
+        settings_btn.clicked.connect(self.open_tuning)
+        bar.addWidget(settings_btn)
+        bar.addSpacing(10)
+        bar.addWidget(live)
+        if self.tilt is None or self.tilt_sign is None:
+            for w in (tilt_up, tilt_down, self.track_combo):
+                w.setEnabled(False)
+            self.track_combo.setToolTip("Camera tilt unavailable" if self.tilt is None
+                                        else "Tracking needs the camera rotation to be 0° or 180°")
+        self.refresh_track_list()
+        self.update_tilt_label()
+        camera_card = make_card("Live camera", self.video, controls)
 
         self.radar = RadarWidget()
         self.line_widget = LineSensorWidget()
@@ -498,7 +752,11 @@ class Dashboard(QMainWindow):
 
     # ---------- camera ----------
     def process_frame(self):
-        frame = facelib.read_frame(self.picam2, self.rotate)
+        try:
+            frame = facelib.read_frame(self.picam2, self.rotate, timeout=CAMERA_TIMEOUT)
+        except TimeoutError:
+            self.camera_lost()
+            return
         faces = facelib.detect(self.detector, frame, DETECT_SCALE)
         labels = self.recognise(frame, faces)
 
@@ -511,9 +769,16 @@ class Dashboard(QMainWindow):
                 color, text = BOX_CAPTURE, "capturing..."
             elif name == "Unknown":
                 color, text = BOX_UNKNOWN, f"Unknown {score:.2f}"
+            elif name == self.track_name:
+                color, text = BOX_TRACK, f"{name} {score:.2f} - tracking"
             else:
                 color, text = BOX_KNOWN, f"{name} {score:.2f}"
             draw_face_box(frame, x, y, w, h, color, text)
+
+        if self.track_name is not None:
+            self.track_step(frame, faces, labels)
+        else:
+            self.stop_turning()
 
         names = {name for name, _ in labels}
         self.add_btn.setEnabled("Unknown" in names and self.dialog is None)
@@ -525,6 +790,34 @@ class Dashboard(QMainWindow):
         self.last_frame = now
         people = len({name for name, _ in self.known})
         self.set_chips(len(faces), people, self.fps)
+
+    def camera_lost(self):
+        """The camera stopped sending frames (usually a loose ribbon cable): keep the UI alive and restart it."""
+        self.camera_timer.stop()
+        self.stop_turning()
+        self.camera_restarts += 1
+        print(f"Camera stopped responding; restarting (attempt {self.camera_restarts})", flush=True)
+        self.video.clear()
+        self.video.setText("Camera stopped responding – restarting…\n\n"
+                           "If this keeps happening, check the camera ribbon cable\n"
+                           "is firmly seated and has slack for the tilt servo.")
+        try:
+            self.picam2.stop()
+            self.picam2.close()
+        except Exception as e:  # the old camera object may already be broken
+            print(f"Closing camera failed: {e}", flush=True)
+        QTimer.singleShot(CAMERA_RETRY, self.restart_camera)
+
+    def restart_camera(self):
+        try:
+            self.picam2 = facelib.start_camera()
+        except Exception as e:
+            print(f"Camera restart failed: {e}", flush=True)
+            self.video.setText("Camera not available – retrying…\n\nCheck the camera ribbon cable.")
+            QTimer.singleShot(CAMERA_RETRY, self.restart_camera)
+            return
+        self.labelled, self.last_recognise = [], 0.0
+        self.camera_timer.start(1)
 
     def recognise(self, frame, faces):
         recognise_now = time.time() - self.last_recognise > RECOGNISE_EVERY
@@ -567,6 +860,92 @@ class Dashboard(QMainWindow):
                 intro = facelib.load_introduction(name) or "No introduction yet."
             self.here_list.addWidget(person_card(name, intro))
 
+    # ---------- camera tilt ----------
+    def refresh_track_list(self):
+        current = self.track_name
+        names = sorted({name for name, _ in self.known})
+        self.track_combo.blockSignals(True)
+        self.track_combo.clear()
+        self.track_combo.addItem("Off")
+        self.track_combo.addItems(names)
+        self.track_combo.setCurrentIndex(names.index(current) + 1 if current in names else 0)
+        self.track_combo.blockSignals(False)
+        self.track_name = current if current in names else None
+
+    def track_selection_changed(self, index):
+        self.track_name = None if index <= 0 else self.track_combo.itemText(index)
+        self.stop_turning()
+
+    def set_lights(self, on):
+        if self.lights is not None:
+            self.lights.set(on)
+        self.light_btn.setText("● Headlights ON" if on else "Headlights")
+
+    def open_tuning(self):
+        if self.tuning is None:
+            self.tuning = TuningDialog(self)
+            self.tuning.finished.connect(lambda _: setattr(self, "tuning", None))
+        self.tuning.show()
+        self.tuning.raise_()
+
+    def stop_turning(self):
+        if self.motors is not None and self.motors.running:
+            self.motors.stop()
+
+    def turn_step(self, face, w):
+        """Turn the robot on its wheels in a short burst so the face moves towards the vertical centre line."""
+        if self.motors is None or not self.turn_check.isChecked() or self.motors.running:
+            return
+        cfg = self.turn_cfg
+        if time.time() - self.last_turn < cfg["cooldown"]:
+            return
+        error = (face[0] + face[2] / 2 - w / 2) / (w / 2) * self.tilt_sign  # -1 = left edge, +1 = right edge
+        deadzone = cfg["deadzone"] / 100
+        if abs(error) < deadzone:
+            return
+        strength = min(1.0, (abs(error) - deadzone) / max(1 - deadzone, 1e-6))
+        burst_ms = int(cfg["min_ms"] + (cfg["max_ms"] - cfg["min_ms"]) * strength)
+        self.motors.spin("right" if error > 0 else "left", cfg["speed"])
+        self.last_turn = time.time()
+        QTimer.singleShot(burst_ms, self.stop_turning)  # every burst is always stopped by this timer
+
+    def nudge_tilt(self, delta):
+        if self.tilt is not None:
+            self.tilt.nudge(delta)
+            self.update_tilt_label()
+
+    def update_tilt_label(self):
+        if self.tilt is None:
+            self.tilt_label.setText("TILT n/a")
+            return
+        # 0 % = fully up (TILT_UP), 100 % = fully down (TILT_DOWN)
+        pct = (self.tilt.position - TILT_UP) * 100 // (TILT_DOWN - TILT_UP)
+        self.tilt_label.setText(f"TILT {self.tilt.position} ({pct}%)")
+        self.tilt_label.setToolTip("0% = fully up, 100% = fully down")
+
+    def track_step(self, frame, faces, labels):
+        """Tilt the camera so the selected person's face sits on the frame's horizontal centre line."""
+        if self.tilt is None or self.tilt_sign is None:
+            return
+        h, w = frame.shape[:2]
+        cv2.line(frame, (0, h // 2), (18, h // 2), BOX_TRACK, 2)       # centre-line markers
+        cv2.line(frame, (w - 18, h // 2), (w, h // 2), BOX_TRACK, 2)
+        if self.turn_check.isChecked():
+            cv2.line(frame, (w // 2, 0), (w // 2, 18), BOX_TRACK, 2)     # vertical centre-line markers
+            cv2.line(frame, (w // 2, h - 18), (w // 2, h), BOX_TRACK, 2)
+        targets = [f for f, (name, _) in zip(faces, labels) if name == self.track_name]
+        if not targets:
+            self.stop_turning()
+            return  # hold position until they come back into view
+        face = max(targets, key=lambda f: f[2] * f[3])
+        self.turn_step(face, w)
+        error = (face[1] + face[3] / 2 - h / 2) / (h / 2)  # -1 = top edge, +1 = bottom edge
+        if abs(error) < TRACK_DEADZONE:
+            return
+        # Face below centre -> tilt down (higher ticks); CameraTilt clamps to TILT_UP..TILT_DOWN.
+        self.tilt.nudge(self.tilt_sign * error * TRACK_GAIN)
+        self.update_tilt_label()
+
     # ---------- adding a person ----------
     def open_enroll_dialog(self):
         self.dialog = EnrollDialog(self)
@@ -606,6 +985,7 @@ class Dashboard(QMainWindow):
                 facelib.save_introduction(c["name"], c["intro"])
             self.capture = None
             self.labelled, self.last_recognise = [], 0.0  # re-recognise everyone straight away
+            self.refresh_track_list()
             self.dialog.finished_ok(c["name"])
 
     def cancel_capture(self):
@@ -620,15 +1000,31 @@ class Dashboard(QMainWindow):
         if c["start"]:
             self.known = facelib.load_known_faces(self.recognizer)
         self.labelled, self.last_recognise = [], 0.0
+        self.refresh_track_list()
 
     def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)
+
+    def shutdown(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.motors is not None:
+            self.motors.close()
+        if self.lights is not None:
+            self.lights.close()
         self.camera_timer.stop()
         self.sensor_timer.stop()
-        self.picam2.stop()
+        try:
+            self.picam2.stop()
+        except Exception:
+            pass
         self.ultrasonic.close()
         for s in self.line_sensors:
             s.close()
-        super().closeEvent(event)
+        if self.tilt is not None:
+            self.tilt.close()
 
 
 def main():
@@ -642,10 +1038,19 @@ def main():
     app.setFont(QFont(FONT, 11))
     app.setStyleSheet(STYLE)
     window = Dashboard(args.rotate)
+    app.aboutToQuit.connect(window.shutdown)
+    # Stop the wheels even if the app is killed with Ctrl+C or `systemctl stop` (SIGTERM).
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: app.quit())
     # Fill the screen; Wayfire sometimes ignores a plain maximise request at start-up.
     window.setGeometry(app.primaryScreen().availableGeometry())
     window.showMaximized()
-    sys.exit(app.exec_())
+    try:
+        code = app.exec_()
+    finally:
+        window.shutdown()
+        force_all_low()
+    sys.exit(code)
 
 
 if __name__ == "__main__":

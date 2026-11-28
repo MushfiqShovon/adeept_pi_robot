@@ -40,8 +40,9 @@ def start_camera():
     return picam2
 
 
-def read_frame(picam2, rotate=0):
-    frame = picam2.capture_array()
+def read_frame(picam2, rotate=0, timeout=None):
+    """Grab the next frame. With a timeout, raises TimeoutError if the camera stops delivering frames."""
+    frame = picam2.capture_array(wait=timeout) if timeout else picam2.capture_array()
     if ROTATIONS[rotate] is not None:
         frame = cv2.rotate(frame, ROTATIONS[rotate])
     return np.ascontiguousarray(frame)
