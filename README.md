@@ -1,6 +1,6 @@
-# Robot Dashboard
+# Adeept Pi Robot — Robot Dashboard
 
-A Raspberry Pi robot dashboard that brings everything onto one screen:
+A Raspberry Pi dashboard for the **Adeept AWR 4WD smart robot car** that brings everything onto one screen:
 
 - **Live camera** with real-time **face recognition** (known people in blue, unknown in red)
 - **Ultrasonic radar** showing the distance ahead, with a warning when something is too close
@@ -14,13 +14,17 @@ Everything runs locally on the Pi — no cloud services, and face data never lea
 
 | Part | Details |
 |---|---|
+| Robot kit | [Adeept AWR 4WD Smart Robot Car Kit](https://www.adeept.com/awr_p0122.html) (four-wheel drive) |
 | Raspberry Pi | Tested on a Raspberry Pi 4 Model B (2 GB), Raspberry Pi OS Bookworm (64-bit) |
 | Camera | Raspberry Pi camera on the CSI port (tested with an OV5647 / Camera v1.3) |
 | Ultrasonic sensor | HC-SR04 style, trigger on GPIO 11, echo on GPIO 8 |
 | Line-tracking sensor | 3-channel, left GPIO 20, middle GPIO 16, right GPIO 19 |
-| Robot HAT | Motor/servo HAT with a PCA9685 PWM controller at I²C `0x40` (not used by the dashboard yet) |
+| Robot HAT | Adeept Robot HAT, original AWR version: PCA9685 servo controller at I²C `0x40`, DC motors driven directly from GPIO (not used by the dashboard yet) |
+| Batteries | 2 × 18650 Li-ion cells in the Adeept battery holder |
 
-GPIO numbers are BCM numbering. If your wiring differs, change the constants near the top of `robot_dashboard.py`.
+GPIO numbers are BCM numbering, matching Adeept's [original AWR code](https://github.com/adeept/Adeept_AWR). If your wiring differs, change the constants near the top of `robot_dashboard.py`.
+
+> **Note on HAT versions:** newer AWR kits ship with the **Adeept Robot HAT V3.x** (e.g. V3.2), which uses a different layout: PCA9685 at `0x5F`, an ADS7830 battery monitor at `0x48`, and different sensor pins (see [Adeept_AWR-V3](https://github.com/adeept/Adeept_AWR-V3)). Run `i2cdetect -y 1` to see which one you have — this project was built on the board that shows only `0x40` (and `0x70`).
 
 ## Installation
 
@@ -36,7 +40,7 @@ OpenCV **4.5.4 or newer** is required (Raspberry Pi OS Bookworm ships 4.6).
 ### 2. Get the code
 
 ```bash
-git clone <your-repo-url> ~/robot
+git clone https://github.com/MushfiqShovon/adeept_pi_robot.git ~/robot
 cd ~/robot
 ```
 
@@ -144,4 +148,5 @@ robot/
 
 ## Credits
 
-Face models from the [OpenCV Model Zoo](https://github.com/opencv/opencv_zoo); see that repository for their licences.
+- Face models from the [OpenCV Model Zoo](https://github.com/opencv/opencv_zoo); see that repository for their licences.
+- Robot hardware and original pin mapping by [Adeept](https://www.adeept.com/) ([Adeept_AWR](https://github.com/adeept/Adeept_AWR)).
